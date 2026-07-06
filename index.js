@@ -9,15 +9,15 @@
 //
 // Fonctionnement :
 // - Elle clique sur un bouton, remplit un petit formulaire.
-// - Un salon de ticket est créé automatiquement, visible
-//   uniquement par le rôle STAFF (pas par elle).
-// - Elle continue la conversation en message privé avec le bot.
-//   Chaque MP est relayé dans le salon via un webhook nommé
-//   "Signalement anonyme" -> son vrai pseudo n'apparaît jamais.
+// - Un salon de ticket est créé automatiquement, visible par le
+//   rôle STAFF et par elle (elle seule, personne d'autre).
+// - Elle écrit ensuite DIRECTEMENT dans ce salon. Chaque message
+//   qu'elle envoie est aussitôt supprimé et reposté via un webhook
+//   sous le nom "Signalement anonyme" -> son vrai pseudo n'apparaît
+//   jamais, ni pour le staff, ni dans l'historique.
 // - Le staff répond normalement dans le salon (visible entre eux,
-//   ce n'est pas eux qu'on anonymise) ; le bot relaie la réponse
-//   en MP à la personne sous le nom générique "L'équipe du club",
-//   sans révéler quel membre du staff a répondu.
+//   ce n'est pas eux qu'on anonymise) ; elle voit directement leur
+//   réponse dans le même salon.
 //
 // Sécurité / cas graves :
 // - Dès l'ouverture du ticket, le bot poste AUTOMATIQUEMENT un
@@ -29,6 +29,14 @@
 // - Une note interne (jamais transmise à la personne) peut être
 //   laissée par le staff dans le salon de ticket en préfixant le
 //   message par "!".
+//
+// ⚠️ Limite à connaître : comme elle a un accès individuel à ce
+// salon (pour pouvoir y écrire), un membre du staff disposant de
+// la permission "Gérer les salons" pourrait, en consultant
+// volontairement les autorisations du salon, deviner qui a ouvert
+// le ticket. Ce n'est pas visible en lisant simplement les
+// messages. Le salon d'identification (IDENTITY_LOG_CHANNEL_ID)
+// reste le moyen "officiel" et tracé de retrouver l'identité.
 // ============================================================
 
 require('dotenv').config();
@@ -121,9 +129,8 @@ client.on('interactionCreate', async (interaction) => {
           "Si tu subis du harcèlement, des violences, ou toute autre situation difficile, tu peux en parler " +
           "au club en toute confiance.\n\n" +
           "Clique sur le bouton ci-dessous pour ouvrir un ticket **anonyme**. Ton pseudo Discord ne sera **jamais " +
-          "affiché** au staff qui te répondra.\n\n" +
-          "*Après l'ouverture, continue la conversation directement en message privé avec le bot — tes messages " +
-          "resteront anonymes.*"
+          "affiché** au staff qui te répondra — tu écris directement dans ton salon de ticket, et tes messages y " +
+          "restent anonymes."
         )
         .setColor(0x2b2d31);
 
@@ -147,7 +154,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (existingChannelId) {
         await interaction.reply({
-          content: 'Tu as déjà un ticket ouvert. Continue simplement à écrire en message privé au bot.',
+          content: `Tu as déjà un ticket ouvert : <#${existingChannelId}>. Écris directement dedans.`,
           ephemeral: true,
         });
         return;
@@ -190,9 +197,9 @@ client.on('interactionCreate', async (interaction) => {
       const guild = interaction.guild;
       const staffRole = await guild.roles.fetch(STAFF_ROLE_ID);
 
-      // Création du salon privé : STAFF UNIQUEMENT.
-      // La personne n'y a pas accès, elle échange via MP avec le bot -> son
-      // vrai pseudo n'apparaît jamais ici.
+      // Création du salon privé : STAFF + la personne elle-même (personne
+      // d'autre). Elle écrira directement ici ; ses messages seront
+      // anonymisés par suppression + repost via webhook.
       const channel = await guild.channels.create({
         name: `ticket-anonyme-${Math.floor(1000 + Math.random() * 9000)}`,
         type: ChannelType.GuildText,
@@ -211,12 +218,21 @@ client.on('interactionCreate', async (interaction) => {
             ],
           },
           {
+            id: interaction.user.id,
+            allow: [
+              PermissionsBitField.Flags.ViewChannel,
+              PermissionsBitField.Flags.SendMessages,
+              PermissionsBitField.Flags.ReadMessageHistory,
+            ],
+          },
+          {
             id: client.user.id,
             allow: [
               PermissionsBitField.Flags.ViewChannel,
               PermissionsBitField.Flags.SendMessages,
               PermissionsBitField.Flags.ManageChannels,
               PermissionsBitField.Flags.ManageWebhooks,
+              PermissionsBitField.Flags.ManageMessages,
             ],
           },
         ],
@@ -240,8 +256,9 @@ client.on('interactionCreate', async (interaction) => {
       await channel.send({
         content:
           `📩 **Nouveau ticket anonyme** — ${staffRole}\n` +
-          `Répondez normalement ici, la personne recevra votre réponse en MP sans savoir qui a répondu.\n` +
-          `Pour une note interne non transmise à la personne, préfixez votre message par "!".`,
+          `La personne concernée écrit directement ici : ses messages sont automatiquement anonymisés (nom réel supprimé, reposté sous "Signalement anonyme").\n` +
+          `Répondez normalement, elle verra votre réponse directement dans ce salon.\n` +
+          `Pour une note interne non transmise/anonymisée, préfixez votre message par "!".`,
         components: [closeRow],
       });
 
@@ -276,7 +293,7 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       await interaction.editReply({
-        content: '✅ Ton ticket a bien été envoyé de manière anonyme. Le staff va te répondre par MP. Continue simplement à écrire ici, en message privé au bot, pour poursuivre la conversation.',
+        content: `✅ Ton ticket a bien été envoyé de manière anonyme. Rends-toi dans <#${channel.id}> pour continuer la conversation avec le staff — tes messages y resteront anonymes.`,
       });
       return;
     }
@@ -287,19 +304,13 @@ client.on('interactionCreate', async (interaction) => {
       const userId = data.byChannel[interaction.channel.id];
 
       if (userId) {
-        try {
-          const user = await client.users.fetch(userId);
-          await user.send('🔒 Ton ticket a été fermé par le staff. Merci de nous avoir contactés.');
-        } catch (e) {
-          // MP fermés côté utilisateur, on ignore
-        }
         delete data.byChannel[interaction.channel.id];
         delete data.byUser[userId];
         saveData(data);
       }
 
-      await interaction.reply('🔒 Fermeture du salon dans 5 secondes...');
-      setTimeout(() => interaction.channel.delete().catch(() => {}), 5000);
+      await interaction.reply('🔒 Ce ticket va être fermé et supprimé dans 10 secondes...');
+      setTimeout(() => interaction.channel.delete().catch(() => {}), 10000);
       return;
     }
   } catch (err) {
@@ -313,62 +324,33 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 // ------------------------------------------------------------
-// Relais des messages (aucune suppression nécessaire, l'anonymat
-// est garanti par construction : la personne n'a jamais accès au
-// salon, elle passe toujours par le MP du bot)
+// Anonymisation des messages de la personne, directement dans
+// son salon de ticket (le staff, lui, écrit normalement)
 // ------------------------------------------------------------
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return; // on ignore les messages du bot / webhook
 
   const data = loadData();
+  const ticketOwnerId = data.byChannel[message.channel.id];
+  if (!ticketOwnerId) return; // pas un salon de ticket, on ignore
 
-  // --- Cas 1 : message envoyé en MP au bot -> relayer dans le salon de ticket ---
-  if (message.channel.type === ChannelType.DM) {
-    const channelId = data.byUser[message.author.id];
-    if (!channelId) {
-      await message.reply(
-        "Tu n'as pas de ticket ouvert. Va sur le serveur du club et clique sur « Ouvrir un ticket anonyme »."
-      );
-      return;
-    }
-    try {
-      const guild = await client.guilds.fetch(GUILD_ID);
-      const channel = await guild.channels.fetch(channelId);
-      const webhook = await getTicketWebhook(channel);
-      await webhook.send({
-        username: 'Signalement anonyme',
-        content: message.content || '[pièce jointe / message vide]',
-        files: [...message.attachments.values()],
-      });
-      await message.react('✅');
-    } catch (e) {
-      console.error('Erreur relais MP -> salon :', e);
-      await message.reply("❌ Impossible de transmettre ton message, le ticket a peut-être été fermé.");
-    }
-    return;
-  }
+  // Seuls les messages de la personne qui a ouvert le ticket sont anonymisés.
+  // Les messages du staff restent visibles normalement entre eux.
+  if (message.author.id !== ticketOwnerId) return;
 
-  // --- Cas 2 : message envoyé par le staff dans un salon de ticket -> relayer en MP ---
-  if (data.byChannel[message.channel.id]) {
-    // Note interne : préfixée par "!", jamais envoyée à la personne
-    if (message.content.startsWith('!')) {
-      await message.react('📝');
-      return;
-    }
+  try {
+    const webhook = await getTicketWebhook(message.channel);
+    const attachments = [...message.attachments.values()];
 
-    const userId = data.byChannel[message.channel.id];
-    try {
-      const user = await client.users.fetch(userId);
-      const embed = new EmbedBuilder()
-        .setAuthor({ name: "📩 Réponse de l'équipe du club" })
-        .setDescription(message.content || '[pièce jointe]')
-        .setColor(0x2b2d31);
-      await user.send({ embeds: [embed], files: [...message.attachments.values()] });
-      await message.react('📤');
-    } catch (e) {
-      await message.reply("⚠️ Impossible d'envoyer le MP (la personne a peut-être bloqué ses MP).");
-    }
-    return;
+    await webhook.send({
+      username: 'Signalement anonyme',
+      content: message.content || '[pièce jointe]',
+      files: attachments,
+    });
+
+    await message.delete().catch(() => {});
+  } catch (e) {
+    console.error('Erreur anonymisation message :', e);
   }
 });
 
